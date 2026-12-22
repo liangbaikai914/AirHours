@@ -1,0 +1,51 @@
+workflows:
+  ios-unsigned:
+    name: AirHours · iOS 未签名 IPA
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+      vars:
+        SCHEME: AirHours
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: "*"
+          include: true
+          source: true
+      cancel_previous_builds: true
+    scripts:
+      - name: 安装 XcodeGen
+        script: |
+          brew install xcodegen
+      - name: 生成 Xcode 工程
+        script: |
+          xcodegen generate --spec project.yml
+      - name: 编译（未签名 Archive）
+        script: |
+          set -e
+          xcodebuild archive \
+            -project AirHours.xcodeproj \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -archivePath build/AirHours.xcarchive \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
+      - name: 打包 Payload 为 IPA
+        script: |
+          set -e
+          APP_PATH=$(find build/AirHours.xcarchive/Products/Applications -maxdepth 1 -name "*.app" | head -1)
+          echo "App: $APP_PATH"
+          rm -rf build/Payload build/AirHours-unsigned.ipa
+          mkdir -p build/Payload
+          cp -R "$APP_PATH" build/Payload/
+          cd build
+          zip -qry AirHours-unsigned.ipa Payload
+          ls -lh AirHours-unsigned.ipa
+    artifacts:
+      - build/AirHours-unsigned.ipa
+      - /tmp/xcodebuild_logs/*.log
