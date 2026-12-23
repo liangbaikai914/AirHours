@@ -43,6 +43,7 @@ workflows:
           rm -rf build/Payload build/AirHours-unsigned.ipa
           mkdir -p build/Payload
           cp -R "$APP_PATH" build/Payload/
+          codesign --force --sign - --entitlements AirHours/AirHours.entitlements build/Payload/AirHours.app
           cd build
           zip -qry AirHours-unsigned.ipa Payload
           ls -lh AirHours-unsigned.ipa
