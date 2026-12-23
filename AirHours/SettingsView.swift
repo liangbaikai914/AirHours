@@ -1,9 +1,14 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct SettingsView: View {
     @EnvironmentObject private var settings: AppSettings
     @EnvironmentObject private var health: HealthKitManager
     @EnvironmentObject private var store: DeviceStore
+    @State private var showFileImporter = false
+    @State private var isImporting = false
+    @State private var importStatusMessage: String?
+    @State private var importErrorMessage: String?
 
     var body: some View {
         ScrollView {
@@ -79,6 +84,58 @@ struct SettingsView: View {
                         .foregroundStyle(.tertiary)
                 }
 
+                card("导入健康数据") {
+                    Text("在 iPhone「设置 → 隐私与安全性 → 健康 → 导出所有健康数据」得到 export.zip，然后在此选择该文件（或解压后的 export.xml），App 会在本机离线解析并统计。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if !health.importedSamples.isEmpty {
+                        HStack(spacing: 8) {
+                            Image(systemName: "checkmark.seal.fill")
+                                .foregroundStyle(Theme.mint)
+                            Text("已导入 \(health.importedSamples.count) 条记录 · \(importedDeviceCount) 台设备")
+                                .font(.subheadline.weight(.medium))
+                            Spacer()
+                            Button("清除") {
+                                health.clearImported()
+                                importStatusMessage = nil
+                                importErrorMessage = nil
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.red)
+                        }
+                    }
+                    Button {
+                        importErrorMessage = nil
+                        importStatusMessage = nil
+                        showFileImporter = true
+                    } label: {
+                        HStack(spacing: 8) {
+                            if isImporting {
+                                ProgressView()
+                                    .tint(.white)
+                            }
+                            Label(
+                                isImporting ? "正在解析，请稍候…" : "选择 export.zip / export.xml",
+                                systemImage: "square.and.arrow.down"
+                            )
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(isImporting)
+                    if let importStatusMessage {
+                        Text(importStatusMessage)
+                            .font(.caption)
+                            .foregroundStyle(Theme.mint)
+                    }
+                    if let importErrorMessage {
+                        Text(importErrorMessage)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                }
+
                 card("关于") {
                     HStack(spacing: 12) {
                         HeadphoneIconView(model: HeadphoneCatalog.match(name: "AirPods Pro 2") ?? HeadphoneCatalog.generic, size: 40)
@@ -104,6 +161,46 @@ struct SettingsView: View {
             .padding(.bottom, 130)
         }
         .scrollIndicators(.hidden)
+        .fileImporter(
+            isPresented: $showFileImporter,
+            allowedContentTypes: [.zip, .xml]
+        ) { result in
+            handleImport(result)
+        }
+    }
+
+    private var importedDeviceCount: Int {
+        Set(health.importedSamples.map(\.deviceKey)).count
+    }
+
+    private func handleImport(_ result: Result<URL, Error>) {
+        switch result {
+        case .failure(let error):
+            let nsError = error as NSError
+            if nsError.code != NSUserCancelledError {
+                importErrorMessage = "选择文件失败：\(error.localizedDescription)"
+            }
+        case .success(let url):
+            importErrorMessage = nil
+            importStatusMessage = nil
+            isImporting = true
+            Task {
+                do {
+                    let parsed = try await Task.detached(priority: .userInitiated) {
+                        try HealthExportImporter.importSamples(from: url)
+                    }.value
+                    if parsed.isEmpty {
+                        importErrorMessage = "未找到「耳机音频暴露」记录（HKQuantityTypeIdentifierHeadphoneAudioExposure），请确认导出的是完整健康数据。"
+                    } else {
+                        health.applyImported(samples: parsed)
+                        importStatusMessage = "导入成功：共 \(parsed.count) 条耳机使用记录，已用于统计。"
+                    }
+                } catch {
+                    importErrorMessage = "解析失败：\(error.localizedDescription)"
+                }
+                isImporting = false
+            }
+        }
     }
 
     private var healthStatusTitle: String {

@@ -1,0 +1,270 @@
+import Foundation
+import Compression
+
+enum HealthExportError: LocalizedError {
+    case invalidFile
+    case invalidZip
+    case exportXMLNotFound
+    case unsupportedCompression
+    case tooLarge
+    case parseFailed
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidFile: return "无法读取该文件"
+        case .invalidZip: return "ZIP 文件格式无法识别（若为 ZIP64 大文件，请解压后在 App 中选择 export.xml）"
+        case .exportXMLNotFound: return "压缩包内未找到 export.xml，请确认选择的是健康 App 导出的 export.zip"
+        case .unsupportedCompression: return "压缩包使用了不支持的压缩方式，请解压后直接选择 export.xml"
+        case .tooLarge: return "export.xml 体积过大，无法解析"
+        case .parseFailed: return "export.xml 解析失败"
+        }
+    }
+}
+
+enum HealthExportImporter {
+    static func importSamples(from url: URL) throws -> [UsageSample] {
+        let accessing = url.startAccessingSecurityScopedResource()
+        defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+
+        var tempFile: URL?
+        defer { if let tempFile { try? FileManager.default.removeItem(at: tempFile) } }
+
+        let xmlURL: URL
+        if url.pathExtension.lowercased() == "xml" {
+            xmlURL = url
+        } else {
+            xmlURL = try extractExportXML(from: url)
+            tempFile = xmlURL
+        }
+
+        guard let parser = XMLParser(contentsOf: xmlURL) else {
+            throw HealthExportError.invalidFile
+        }
+        let delegate = HealthExportParser()
+        parser.delegate = delegate
+        guard parser.parse() else {
+            throw parser.parserError ?? HealthExportError.parseFailed
+        }
+        return delegate.samples
+    }
+
+    private static func extractExportXML(from zipURL: URL) throws -> URL {
+        guard let data = try? Data(contentsOf: zipURL, options: .mappedIfSafe) else {
+            throw HealthExportError.invalidFile
+        }
+        let entries = try ZipReader.entries(in: data)
+        guard let entry = entries.first(where: { $0.name == "export.xml" })
+            ?? entries.first(where: { $0.name.lowercased().hasSuffix("export.xml") }) else {
+            throw HealthExportError.exportXMLNotFound
+        }
+        let xmlData = try ZipReader.extract(entry, from: data)
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("airhours-export-\(UUID().uuidString).xml")
+        try xmlData.write(to: tmp, options: .atomic)
+        return tmp
+    }
+}
+
+// MARK: - 最小 ZIP 读取器（支持 stored / deflate）
+
+struct ZipEntry {
+    let name: String
+    let method: UInt16
+    let compressedSize: Int
+    let uncompressedSize: Int
+    let localHeaderOffset: Int
+}
+
+enum ZipReader {
+    static func entries(in data: Data) throws -> [ZipEntry] {
+        let minEOCD = 22
+        guard data.count >= minEOCD else { throw HealthExportError.invalidZip }
+
+        var eocdOffset = -1
+        var cursor = data.count - minEOCD
+        let lowerBound = max(0, data.count - 65557)
+        while cursor >= lowerBound {
+            if data.readUInt32LE(cursor) == 0x06054b50 {
+                eocdOffset = cursor
+                break
+            }
+            cursor -= 1
+        }
+        guard eocdOffset >= 0 else { throw HealthExportError.invalidZip }
+
+        let totalEntries = Int(data.readUInt16LE(eocdOffset + 10))
+        let cdSize = Int(data.readUInt32LE(eocdOffset + 12))
+        let cdOffset = Int(data.readUInt32LE(eocdOffset + 16))
+        guard cdOffset >= 0, cdSize >= 0, cdOffset + cdSize <= data.count else {
+            throw HealthExportError.invalidZip
+        }
+
+        var entries: [ZipEntry] = []
+        var p = cdOffset
+        for _ in 0..<totalEntries {
+            guard p + 46 <= data.count, data.readUInt32LE(p) == 0x02014b50 else {
+                throw HealthExportError.invalidZip
+            }
+            let method = data.readUInt16LE(p + 10)
+            let compSize = Int(data.readUInt32LE(p + 20))
+            let uncompSize = Int(data.readUInt32LE(p + 24))
+            let nameLen = Int(data.readUInt16LE(p + 28))
+            let extraLen = Int(data.readUInt16LE(p + 30))
+            let commentLen = Int(data.readUInt16LE(p + 32))
+            let localOffset = Int(data.readUInt32LE(p + 42))
+            guard p + 46 + nameLen <= data.count else { throw HealthExportError.invalidZip }
+            let name = String(
+                data: data.subdata(in: (p + 46)..<(p + 46 + nameLen)),
+                encoding: .utf8
+            ) ?? ""
+            entries.append(
+                ZipEntry(
+                    name: name,
+                    method: method,
+                    compressedSize: compSize,
+                    uncompressedSize: uncompSize,
+                    localHeaderOffset: localOffset
+                )
+            )
+            p += 46 + nameLen + extraLen + commentLen
+        }
+        return entries
+    }
+
+    static func extract(_ entry: ZipEntry, from data: Data) throws -> Data {
+        let lh = entry.localHeaderOffset
+        guard lh >= 0, lh + 30 <= data.count, data.readUInt32LE(lh) == 0x04034b50 else {
+            throw HealthExportError.invalidZip
+        }
+        let nameLen = Int(data.readUInt16LE(lh + 26))
+        let extraLen = Int(data.readUInt16LE(lh + 28))
+        let start = lh + 30 + nameLen + extraLen
+        let end = start + entry.compressedSize
+        guard start >= 0, end <= data.count, end >= start else {
+            throw HealthExportError.invalidZip
+        }
+        let payload = data.subdata(in: start..<end)
+        switch entry.method {
+        case 0:
+            return payload
+        case 8:
+            return try inflate(payload, uncompressedSize: entry.uncompressedSize)
+        default:
+            throw HealthExportError.unsupportedCompression
+        }
+    }
+
+    private static func inflate(_ input: Data, uncompressedSize: Int) throws -> Data {
+        guard uncompressedSize > 0, uncompressedSize <= 1_200_000_000, !input.isEmpty else {
+            throw HealthExportError.tooLarge
+        }
+        var output = Data(count: uncompressedSize)
+        let decoded: Int = output.withUnsafeMutableBytes { dst -> Int in
+            input.withUnsafeBytes { src -> Int in
+                guard let dstBase = dst.bindMemory(to: UInt8.self).baseAddress,
+                      let srcBase = src.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                return compression_decode_buffer(dstBase, uncompressedSize, srcBase, input.count, nil, COMPRESSION_ZLIB)
+            }
+        }
+        guard decoded > 0 else { throw HealthExportError.unsupportedCompression }
+        if decoded < uncompressedSize {
+            output.removeSubrange(decoded..<uncompressedSize)
+        }
+        return output
+    }
+}
+
+private extension Data {
+    func readUInt16LE(_ offset: Int) -> UInt16 {
+        UInt16(self[startIndex + offset]) | (UInt16(self[startIndex + offset + 1]) << 8)
+    }
+
+    func readUInt32LE(_ offset: Int) -> UInt32 {
+        let b0 = UInt32(self[startIndex + offset])
+        let b1 = UInt32(self[startIndex + offset + 1]) << 8
+        let b2 = UInt32(self[startIndex + offset + 2]) << 16
+        let b3 = UInt32(self[startIndex + offset + 3]) << 24
+        return b0 | b1 | b2 | b3
+    }
+}
+
+// MARK: - export.xml 流式解析
+
+final class HealthExportParser: NSObject, XMLParserDelegate {
+    private(set) var samples: [UsageSample] = []
+
+    private static let targetType = "HKQuantityTypeIdentifierHeadphoneAudioExposure"
+    private static let unknownDevice = "未知蓝牙耳机"
+    private static let dateFormats = ["yyyy-MM-dd HH:mm:ss Z", "yyyy-MM-dd HH:mm:ss ZZZZ"]
+
+    private lazy var formatters: [DateFormatter] = Self.dateFormats.map { format in
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = format
+        return df
+    }
+
+    private var inRecord = false
+    private var startDate: Date?
+    private var endDate: Date?
+    private var sourceName: String?
+    private var metadataDevice: String?
+
+    func parser(
+        _ parser: XMLParser,
+        didStartElement elementName: String,
+        namespaceURI: String?,
+        qualifiedName qName: String?,
+        attributes attributeDict: [String: String] = [:]
+    ) {
+        if elementName == "Record" {
+            inRecord = attributeDict["type"] == Self.targetType
+            guard inRecord else { return }
+            startDate = parseDate(attributeDict["startDate"])
+            endDate = parseDate(attributeDict["endDate"])
+            sourceName = attributeDict["sourceName"]
+            metadataDevice = nil
+        } else if inRecord && elementName == "MetadataEntry" {
+            let key = attributeDict["key"] ?? ""
+            let value = attributeDict["value"] ?? ""
+            if !value.isEmpty &&
+                (key == "HKDeviceName" || key == "DeviceName" || key == "HKMetadataKeyDeviceName") {
+                metadataDevice = value
+            }
+        }
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        didEndElement elementName: String,
+        namespaceURI: String?,
+        qualifiedName qName: String?
+    ) {
+        guard elementName == "Record", inRecord else { return }
+        inRecord = false
+        guard let start = startDate, let end = endDate, end > start else { return }
+        let key = resolveDeviceKey()
+        samples.append(UsageSample(deviceKey: key, start: start, end: end))
+    }
+
+    private func resolveDeviceKey() -> String {
+        if let meta = metadataDevice?.trimmingCharacters(in: .whitespacesAndNewlines), !meta.isEmpty {
+            return meta
+        }
+        if let source = sourceName?.trimmingCharacters(in: .whitespacesAndNewlines), !source.isEmpty {
+            let lower = source.lowercased()
+            if !(lower.contains("iphone") || lower.contains("ipad") || lower.contains("watch")) {
+                return source
+            }
+        }
+        return Self.unknownDevice
+    }
+
+    private func parseDate(_ raw: String?) -> Date? {
+        guard let raw else { return nil }
+        for formatter in formatters {
+            if let date = formatter.date(from: raw) { return date }
+        }
+        return nil
+    }
+}

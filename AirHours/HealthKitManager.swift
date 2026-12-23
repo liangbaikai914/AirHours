@@ -25,6 +25,9 @@ final class HealthKitManager: ObservableObject {
             reload()
         }
     }
+    @Published var importedSamples: [UsageSample] = []
+
+    private var healthSamples: [UsageSample] = []
 
     private static let demoKey = "airhours.useDemoData"
     private static let unknownDevice = "未知蓝牙耳机"
@@ -32,7 +35,13 @@ final class HealthKitManager: ObservableObject {
     init() {
         let demo = UserDefaults.standard.bool(forKey: Self.demoKey)
         useDemoData = demo
-        samples = demo ? DemoData.samples() : []
+        samples = []
+        importedSamples = loadImportedSamples()
+        if demo {
+            samples = DemoData.samples()
+        } else if !importedSamples.isEmpty {
+            samples = importedSamples
+        }
     }
 
     var isHealthDataAvailable: Bool { HKHealthStore.isHealthDataAvailable() }
@@ -61,6 +70,10 @@ final class HealthKitManager: ObservableObject {
             samples = DemoData.samples()
             return
         }
+        if !importedSamples.isEmpty {
+            samples = importedSamples
+            return
+        }
         fetchSamples()
     }
 
@@ -82,14 +95,68 @@ final class HealthKitManager: ObservableObject {
                 if let error {
                     self.errorMessage = "读取健康数据失败：\(error.localizedDescription)"
                 }
-                if !self.useDemoData {
-                    self.samples = raw.map { sample in
-                        UsageSample(deviceKey: Self.deviceKey(for: sample), start: sample.startDate, end: sample.endDate)
-                    }
+                let mapped = raw.map { sample in
+                    UsageSample(deviceKey: Self.deviceKey(for: sample), start: sample.startDate, end: sample.endDate)
+                }
+                self.healthSamples = mapped
+                if !self.useDemoData && self.importedSamples.isEmpty {
+                    self.samples = mapped
                 }
             }
         }
         store.execute(query)
+    }
+
+    // MARK: - 手动导入（export.zip / export.xml）
+
+    func applyImported(samples newSamples: [UsageSample]) {
+        importedSamples = newSamples
+        persistImportedSamples(newSamples)
+        if useDemoData {
+            useDemoData = false
+        } else {
+            samples = newSamples
+        }
+    }
+
+    func clearImported() {
+        importedSamples = []
+        try? FileManager.default.removeItem(at: importedFileURL)
+        if useDemoData {
+            samples = DemoData.samples()
+        } else {
+            samples = healthSamples
+            fetchSamples()
+        }
+    }
+
+    private struct PersistedSample: Codable {
+        let deviceKey: String
+        let start: Date
+        let end: Date
+    }
+
+    private var importedFileURL: URL {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("imported_samples.json")
+    }
+
+    private func persistImportedSamples(_ newSamples: [UsageSample]) {
+        let items = newSamples.map {
+            PersistedSample(deviceKey: $0.deviceKey, start: $0.start, end: $0.end)
+        }
+        if let data = try? JSONEncoder().encode(items) {
+            try? data.write(to: importedFileURL, options: .atomic)
+        }
+    }
+
+    private func loadImportedSamples() -> [UsageSample] {
+        guard let data = try? Data(contentsOf: importedFileURL),
+              let items = try? JSONDecoder().decode([PersistedSample].self, from: data) else {
+            return []
+        }
+        return items.map { UsageSample(deviceKey: $0.deviceKey, start: $0.start, end: $0.end) }
     }
 
     private static func deviceKey(for sample: HKQuantitySample) -> String {
