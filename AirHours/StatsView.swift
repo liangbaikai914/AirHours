@@ -8,10 +8,8 @@ struct StatsView: View {
     @State private var period: StatsPeriod = .day
 
     private var selectedDevice: Device? {
-        if let id = selectedDeviceID, let matched = store.devices.first(where: { $0.id == id }) {
-            return matched
-        }
-        return store.devices.first
+        guard let id = selectedDeviceID else { return nil }
+        return store.devices.first { $0.id == id }
     }
 
     private var samples: [UsageSample] { health.samples }
@@ -46,7 +44,7 @@ struct StatsView: View {
                         progress: ringProgress,
                         total: periodTotal,
                         caption: period.caption,
-                        deviceName: selectedDevice?.displayName ?? ""
+                        deviceName: selectedDevice?.displayName ?? "全部耳机"
                     )
                     .padding(.top, 4)
                     deviceStrip
@@ -95,6 +93,7 @@ struct StatsView: View {
     private var deviceStrip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 16) {
+                allChip(isSelected: selectedDevice == nil)
                 ForEach(store.devices) { device in
                     deviceChip(device, isSelected: device.id == selectedDevice?.id)
                 }
@@ -103,6 +102,36 @@ struct StatsView: View {
             .padding(.vertical, 6)
         }
         .frame(maxWidth: .infinity)
+    }
+
+    private func allChip(isSelected: Bool) -> some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.3)) {
+                selectedDeviceID = nil
+            }
+        } label: {
+            VStack(spacing: 6) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 15, style: .continuous)
+                        .fill(LinearGradient(colors: [Theme.accent, Theme.accent2], startPoint: .topLeading, endPoint: .bottomTrailing))
+                    Image(systemName: "headphones")
+                        .font(.system(size: 22, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
+                .frame(width: 50, height: 50)
+                .padding(4)
+                .background {
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .strokeBorder(isSelected ? Theme.accent : Color.clear, lineWidth: 2.5)
+                }
+                .scaleEffect(isSelected ? 1.08 : 1.0)
+                Text("全部")
+                    .font(.caption2.weight(isSelected ? .semibold : .regular))
+                    .foregroundStyle(isSelected ? Color.primary : Color.secondary)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private func deviceChip(_ device: Device, isSelected: Bool) -> some View {
@@ -136,12 +165,10 @@ struct StatsView: View {
                 Text("详细数据")
                     .font(.headline)
                 Spacer()
-                if let selectedDevice {
-                    Text(selectedDevice.model.name)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
+                Text(selectedDevice?.model.name ?? "全部耳机合计")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
 
             Picker("视图", selection: $period) {
