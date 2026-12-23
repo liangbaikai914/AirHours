@@ -9,7 +9,7 @@ struct UsageBucket: Identifiable {
 }
 
 enum StatsPeriod: String, CaseIterable, Identifiable {
-    case day, week, month
+    case day, week, month, total
 
     var id: String { rawValue }
 
@@ -18,6 +18,7 @@ enum StatsPeriod: String, CaseIterable, Identifiable {
         case .day: return "日"
         case .week: return "周"
         case .month: return "月"
+        case .total: return "全部"
         }
     }
 
@@ -26,20 +27,26 @@ enum StatsPeriod: String, CaseIterable, Identifiable {
         case .day: return "今日使用时长"
         case .week: return "本周使用时长"
         case .month: return "本月使用时长"
+        case .total: return "累计使用时长"
         }
     }
 }
 
 enum UsageAnalytics {
     static func interval(for period: StatsPeriod, reference: Date = Date(), calendar: Calendar = .current) -> DateInterval {
-        let unit: Calendar.Component
         switch period {
-        case .day: unit = .day
-        case .week: unit = .weekOfYear
-        case .month: unit = .month
+        case .day:
+            return calendar.dateInterval(of: .day, for: reference)
+                ?? DateInterval(start: calendar.startOfDay(for: reference), duration: 86400)
+        case .week:
+            return calendar.dateInterval(of: .weekOfYear, for: reference)
+                ?? DateInterval(start: calendar.startOfDay(for: reference), duration: 86400)
+        case .month:
+            return calendar.dateInterval(of: .month, for: reference)
+                ?? DateInterval(start: calendar.startOfDay(for: reference), duration: 86400)
+        case .total:
+            return DateInterval(start: .distantPast, end: .distantFuture)
         }
-        return calendar.dateInterval(of: unit, for: reference)
-            ?? DateInterval(start: calendar.startOfDay(for: reference), duration: 86400)
     }
 
     static func total(samples: [UsageSample], deviceKey: String?, in interval: DateInterval) -> TimeInterval {
@@ -95,6 +102,39 @@ enum UsageAnalytics {
                 } else {
                     label = "\(String(format: "%02d", year % 100))/\(month)"
                 }
+                return UsageBucket(label: label, date: monthStart, duration: duration)
+            }
+        case .total:
+            guard let earliest = filtered.map(\.start).min() else { return [] }
+            let firstMonthStart = calendar.dateInterval(of: .month, for: earliest)?.start ?? earliest
+            let currentMonthStart = calendar.dateInterval(of: .month, for: reference)?.start ?? reference
+            var monthStarts: [Date] = []
+            var cursor = firstMonthStart
+            while cursor <= currentMonthStart {
+                monthStarts.append(cursor)
+                guard let next = calendar.date(byAdding: .month, value: 1, to: cursor), next > cursor else { break }
+                cursor = next
+            }
+            if monthStarts.count > 24 {
+                let years = Set(monthStarts.map { calendar.component(.year, from: $0) }).sorted()
+                return years.compactMap { year -> UsageBucket? in
+                    guard let start = calendar.date(from: DateComponents(year: year, month: 1, day: 1)),
+                          let end = calendar.date(from: DateComponents(year: year + 1, month: 1, day: 1)) else { return nil }
+                    let duration = filtered
+                        .filter { $0.start >= start && $0.start < end }
+                        .reduce(0) { $0 + $1.duration }
+                    return UsageBucket(label: "\(year)年", date: start, duration: duration)
+                }
+            }
+            return monthStarts.map { monthStart -> UsageBucket in
+                var duration: TimeInterval = 0
+                if let monthInterval = calendar.dateInterval(of: .month, for: monthStart) {
+                    duration = filtered
+                        .filter { $0.start >= monthInterval.start && $0.start < monthInterval.end }
+                        .reduce(0) { $0 + $1.duration }
+                }
+                let comps = calendar.dateComponents([.year, .month], from: monthStart)
+                let label = String(format: "%02d/%d", (comps.year ?? 0) % 100, comps.month ?? 1)
                 return UsageBucket(label: label, date: monthStart, duration: duration)
             }
         }

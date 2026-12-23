@@ -209,6 +209,9 @@ final class HealthExportParser: NSObject, XMLParserDelegate {
     private var endDate: Date?
     private var sourceName: String?
     private var metadataDevice: String?
+    private var metadataValues: [String] = []
+    private var deviceName: String?
+    private var deviceModel: String?
 
     func parser(
         _ parser: XMLParser,
@@ -224,12 +227,22 @@ final class HealthExportParser: NSObject, XMLParserDelegate {
             endDate = parseDate(attributeDict["endDate"])
             sourceName = attributeDict["sourceName"]
             metadataDevice = nil
+            metadataValues = []
+            if let device = attributeDict["device"] {
+                deviceName = Self.extractDeviceField("name", from: device)
+                deviceModel = Self.extractDeviceField("model", from: device)
+            } else {
+                deviceName = nil
+                deviceModel = nil
+            }
         } else if inRecord && elementName == "MetadataEntry" {
             let key = attributeDict["key"] ?? ""
             let value = attributeDict["value"] ?? ""
-            if !value.isEmpty &&
-                (key == "HKDeviceName" || key == "DeviceName" || key == "HKMetadataKeyDeviceName") {
-                metadataDevice = value
+            if !value.isEmpty {
+                metadataValues.append(value)
+                if key == "HKDeviceName" || key == "DeviceName" || key == "HKMetadataKeyDeviceName" {
+                    metadataDevice = value
+                }
             }
         }
     }
@@ -251,13 +264,47 @@ final class HealthExportParser: NSObject, XMLParserDelegate {
         if let meta = metadataDevice?.trimmingCharacters(in: .whitespacesAndNewlines), !meta.isEmpty {
             return meta
         }
-        if let source = sourceName?.trimmingCharacters(in: .whitespacesAndNewlines), !source.isEmpty {
-            let lower = source.lowercased()
-            if !(lower.contains("iphone") || lower.contains("ipad") || lower.contains("watch")) {
-                return source
+        // 元数据里带品牌/型号关键词的值优先
+        for value in metadataValues {
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && Self.looksLikeHeadphone(trimmed) { return trimmed }
+        }
+        var deviceCandidates: [String] = []
+        for candidate in [deviceName, deviceModel, sourceName] {
+            if let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+                deviceCandidates.append(trimmed)
             }
         }
+        for name in deviceCandidates where Self.looksLikeHeadphone(name) {
+            return name
+        }
+        for name in deviceCandidates where !Self.isAppleSourceDevice(name) {
+            return name
+        }
         return Self.unknownDevice
+    }
+
+    private static func isAppleSourceDevice(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        return lower.contains("iphone") || lower.contains("ipad") || lower.contains("watch")
+    }
+
+    private static func looksLikeHeadphone(_ name: String) -> Bool {
+        if HeadphoneCatalog.match(name: name) != nil { return true }
+        let lower = name.lowercased()
+        let hints = ["airpods", "freebuds", "enco", "redmi", "xiaomi", "buds", "beats", "headphone", "耳机"]
+        return hints.contains { lower.contains($0) }
+    }
+
+    private static func extractDeviceField(_ field: String, from device: String) -> String? {
+        for part in device.split(separator: ",") {
+            let piece = part.trimmingCharacters(in: .whitespaces)
+            if piece.hasPrefix(field + ":") {
+                let value = piece.dropFirst(field.count + 1).trimmingCharacters(in: .whitespaces)
+                return value.isEmpty ? nil : value
+            }
+        }
+        return nil
     }
 
     private func parseDate(_ raw: String?) -> Date? {
