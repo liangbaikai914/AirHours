@@ -163,7 +163,7 @@ struct SettingsView: View {
         .scrollIndicators(.hidden)
         .fileImporter(
             isPresented: $showFileImporter,
-            allowedContentTypes: [.zip, .xml]
+            allowedContentTypes: [.zip, .xml, .data]
         ) { result in
             handleImport(result)
         }

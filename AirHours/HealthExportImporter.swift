@@ -13,7 +13,7 @@ enum HealthExportError: LocalizedError {
         switch self {
         case .invalidFile: return "无法读取该文件"
         case .invalidZip: return "ZIP 文件格式无法识别（若为 ZIP64 大文件，请解压后在 App 中选择 export.xml）"
-        case .exportXMLNotFound: return "压缩包内未找到 export.xml，请确认选择的是健康 App 导出的 export.zip"
+        case .exportXMLNotFound: return "压缩包内未找到 XML 数据文件，请确认选择的是健康 App 导出的数据压缩包，或其中的 .xml 文件"
         case .unsupportedCompression: return "压缩包使用了不支持的压缩方式，请解压后直接选择 export.xml"
         case .tooLarge: return "export.xml 体积过大，无法解析"
         case .parseFailed: return "export.xml 解析失败"
@@ -29,12 +29,18 @@ enum HealthExportImporter {
         var tempFile: URL?
         defer { if let tempFile { try? FileManager.default.removeItem(at: tempFile) } }
 
+        // 按文件内容判断类型（不依赖文件名/扩展名与语言）
+        let head = Self.readHead(of: url)
+        let isZip = head.count >= 2
+            && head[head.startIndex] == 0x50
+            && head[head.startIndex + 1] == 0x4B
+
         let xmlURL: URL
-        if url.pathExtension.lowercased() == "xml" {
-            xmlURL = url
-        } else {
+        if isZip {
             xmlURL = try extractExportXML(from: url)
             tempFile = xmlURL
+        } else {
+            xmlURL = url
         }
 
         guard let parser = XMLParser(contentsOf: xmlURL) else {
@@ -48,13 +54,27 @@ enum HealthExportImporter {
         return delegate.samples
     }
 
+    private static func readHead(of url: URL) -> Data {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return Data() }
+        defer { try? handle.close() }
+        return (try? handle.read(upToCount: 512)) ?? Data()
+    }
+
     private static func extractExportXML(from zipURL: URL) throws -> URL {
         guard let data = try? Data(contentsOf: zipURL, options: .mappedIfSafe) else {
             throw HealthExportError.invalidFile
         }
         let entries = try ZipReader.entries(in: data)
-        guard let entry = entries.first(where: { $0.name == "export.xml" })
-            ?? entries.first(where: { $0.name.lowercased().hasSuffix("export.xml") }) else {
+        // 不依赖英文文件名：取压缩包里体积最大的 .xml 数据文件（排除 *_cda.xml）
+        let xmlEntries = entries.filter {
+            !$0.name.hasSuffix("/") && $0.name.lowercased().hasSuffix(".xml")
+        }
+        guard !xmlEntries.isEmpty else {
+            throw HealthExportError.exportXMLNotFound
+        }
+        let primary = xmlEntries.filter { !$0.name.lowercased().contains("cda") }
+        let pool = primary.isEmpty ? xmlEntries : primary
+        guard let entry = pool.max(by: { $0.uncompressedSize < $1.uncompressedSize }) else {
             throw HealthExportError.exportXMLNotFound
         }
         let xmlData = try ZipReader.extract(entry, from: data)
