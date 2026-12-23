@@ -44,6 +44,8 @@ workflows:
           mkdir -p build/Payload
           cp -R "$APP_PATH" build/Payload/
           codesign --force --sign - --entitlements AirHours/AirHours.entitlements build/Payload/AirHours.app
+          echo "--- 校验已嵌入的 entitlements ---"
+          codesign -d --entitlements :- build/Payload/AirHours.app 2>&1 || true
           cd build
           zip -qry AirHours-unsigned.ipa Payload
           ls -lh AirHours-unsigned.ipa
