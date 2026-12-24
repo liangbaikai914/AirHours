@@ -11,6 +11,7 @@ targets:
   AirHours:
     type: application
     platform: iOS
+    productName: AirHours
     sources:
       - path: AirHours
     info:
@@ -30,6 +31,7 @@ targets:
         com.apple.developer.healthkit: true
     settings:
       base:
+        PRODUCT_NAME: AirHours
         PRODUCT_BUNDLE_IDENTIFIER: com.airhours.app
         MARKETING_VERSION: "1.0"
         CURRENT_PROJECT_VERSION: "1"
